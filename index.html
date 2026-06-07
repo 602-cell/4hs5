@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>이목구비 매치 게임 (정밀 최적화 버전)</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js" crossorigin="anonymous"></script>
+    
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background: #000;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-family: 'Malgun Gothic', sans-serif;
+            color: white;
+            height: 100vh;
+            overflow: hidden;
+        }
+        #game-container {
+            position: relative;
+            width: 100vw;
+            max-width: 450px;
+            height: 100vh;
+            max-height: 800px;
+            box-shadow: 0 0 20px rgba(0,0,0,0.8);
+            background: #111;
+            overflow: hidden;
+        }
+        #webcam {
+            position: absolute;
+            width: 640px;
+            height: 480px;
+            opacity: 0;
+            pointer-events: none;
+        }
+        #gameCanvas {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1); /* 거울 모드 */
+        }
+        #ui {
+            position: absolute;
+            top: 20px;
+            left: 5%;
+            width: 90%;
+            z-index: 20;
+            background: rgba(0, 0, 0, 0.6);
+            backdrop-filter: blur(5px);
+            padding: 15px;
+            border-radius: 12px;
+            box-sizing: border-box;
+            text-align: center;
+        }
+        h1 { margin: 0 0 8px 0; font-size: 20px; color: #ff007f; text-shadow: 0 0 8px rgba(255,0,127,0.5); }
+        .status { font-size: 22px; font-weight: bold; margin-bottom: 5px; color: #00ffcc; }
+        .score { font-size: 16px; color: #fff; }
+    </style>
+</head>
+<body>
+
+    <div id="game-container">
+        <video id="webcam" autoplay playsinline muted></video>
+        <canvas id="gameCanvas" width="720" height="1280"></canvas>
+        
+        <div id="ui">
+            <h1>FACE MATCH GAME</h1>
+            <div class="status" id="stage-info">카메라 연결 중...</div>
+            <div class="score" id="score-info">점수: 0</div>
+        </div>
+    </div>
+
+<script>
+const videoElement = document.getElementById('webcam');
+const canvasElement = document.getElementById('gameCanvas');
+const canvasCtx = canvasElement.getContext('2d');
+const stageInfo = document.getElementById('stage-info');
+const scoreInfo = document.getElementById('score-info');
+
+// 게임 단계 세분화: LEFT_EYE -> RIGHT_EYE -> NOSE -> MOUTH -> FINISH
+let currentStage = 'LEFT_EYE'; 
+let fallingY = 0;
+let blinkCooldown = false;
+let score = 0;
+let isGameReady = false;
+
+// 각 파츠별 고정 Y좌표 저장
+let matchedPositions = { leftEye: null, rightEye: null, nose: null, mouth: null };
+
+const faceMesh = new FaceMesh({
+    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
+});
+
+faceMesh.setOptions({
+    maxNumFaces: 1,
+    refineLandmarks: true,
+    minDetectionConfidence: 0.5,
+    minTrackingConfidence: 0.5
+});
+
+faceMesh.onResults(onResults);
+
+navigator.mediaDevices.getUserMedia({ 
+    video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" }, 
+    audio: false 
+})
+.then((stream) => {
+    videoElement.srcObject = stream;
+    videoElement.onloadedmetadata = () => {
+        videoElement.play();
+        stageInfo.innerText = "왼쪽 눈 준비! 깜빡이세요";
+        isGameReady = true;
+        
+        const camera = new Camera(videoElement, {
+            onFrame: async () => { if (isGameReady) await faceMesh.send({image: videoElement}); },
+            width: videoElement.videoWidth,
+            height: videoElement.videoHeight
+        });
+        camera.start();
+    };
+})
+.catch((err) => {
+    stageInfo.innerText = "카메라 권한을 허용해주세요!";
+});
+
+// 눈 깜빡임 감지 알고리즘
+function checkBlink(landmarks) {
+    const topEye = landmarks[159];
+    const bottomEye = landmarks[145];
+    const distance = Math.sqrt(Math.pow(topEye.x - bottomEye.x, 2) + Math.pow(topEye.y - bottomEye.y, 2));
+    return distance < 0.016; 
+}
+
+function onResults(results) {
+    if (!results.image || results.image.width === 0) return;
+
+    canvasCtx.save();
+    canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+    
+    let videoWidth = results.image.width;
+    let videoHeight = results.image.height;
+    let canvasWidth = canvasElement.width;
+    let canvasHeight = canvasElement.height;
+    
+    let scale = Math.max(canvasWidth / videoWidth, canvasHeight / videoHeight);
+    let xOffset = (canvasWidth - videoWidth * scale) / 2;
+    let yOffset = (canvasHeight - videoHeight * scale) / 2;
+    
+    canvasCtx.drawImage(results.image, xOffset, yOffset, videoWidth * scale, videoHeight * scale);
+
+    if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
+        const landmarks = results.multiFaceLandmarks[0];
+
+        const getCanvasCoords = (lm) => ({
+            x: lm.x * videoWidth * scale + xOffset,
+            y: lm.y * videoHeight * scale + yOffset
+        });
+
+        // 랜드마크 세부 정의
+        const realLeftEye = getCanvasCoords(landmarks[159]);  // 왼쪽 눈 중심
+        const realRightEye = getCanvasCoords(landmarks[386]); // 오른쪽 눈 중심
+        const realNoseCenter = getCanvasCoords(landmarks[1]);  // 코끝 (콧대 포함 추적 기준점)
+        const realMouthCenter = getCanvasCoords(landmarks[13]);// 입술 중심
+
+        // --- 기능 1: 원래 자리에 피부색 마스킹 처리 ---
+        canvasCtx.fillStyle = "rgba(225, 180, 150, 0.98)"; 
+
+        // 왼쪽 눈 원래 자리 지우기 (눈 크기에 맞춰 납작하게)
+        canvasCtx.beginPath(); canvasCtx.ellipse(realLeftEye.x, realLeftEye.y, 65, 30, 0, 0, 2 * Math.PI); canvasCtx.fill();
+        // 오른쪽 눈 원래 자리 지우기
+        canvasCtx.beginPath(); canvasCtx.ellipse(realRightEye.x, realRightEye.y, 65, 30, 0, 0, 2 * Math.PI); canvasCtx.fill();
+        // 코 원래 자리 지우기 (콧대 포함 위로 긴 타원)
+        canvasCtx.beginPath(); canvasCtx.ellipse(realNoseCenter.x, realNoseCenter.y - 15, 45, 65, 0, 0, 2 * Math.PI); canvasCtx.fill();
+        // 입 원래 자리 지우기 (입꼬리 끝까지 길게 타원)
+        canvasCtx.beginPath(); canvasCtx.ellipse(realMouthCenter.x, realMouthCenter.y, 105, 35, 0, 0, 2 * Math.PI); canvasCtx.fill();
+
+        // --- 기능 2: 눈 깜빡임 입력 감지 ---
+        if (checkBlink(landmarks) && !blinkCooldown && currentStage !== 'FINISH') {
+            blinkCooldown = true;
+            evaluateMatch(realLeftEye, realRightEye, realNoseCenter, realMouthCenter);
+            setTimeout(() => { blinkCooldown = false; }, 800); 
+        }
+
+        // --- 기능 3: 프레임 애니메이션 속도 ---
+        if (currentStage !== 'FINISH') {
+            fallingY += 11; 
+            if (fallingY > canvasElement.height) fallingY = 0;
+        }
+
+        // 이목구비 크롭 배치 렌더링
+        drawFaceParts(results.image, scale, xOffset, yOffset, realLeftEye, realRightEye, realNoseCenter, realMouthCenter);
+    }
+    canvasCtx.restore();
+}
+
+// 단계별 판정 처리
+function evaluateMatch(lEye, rEye, nose, mouth) {
+    let targetY = 0;
+    if (currentStage === 'LEFT_EYE') {
+        targetY = lEye.y;
+        matchedPositions.leftEye = fallingY;
+        calcScore(fallingY, targetY);
+        currentStage = 'RIGHT_EYE';
+        fallingY = 0;
+        stageInfo.innerText = "다음: 오른쪽 눈 맞추기!";
+    } else if (currentStage === 'RIGHT_EYE') {
+        targetY = rEye.y;
+        matchedPositions.rightEye = fallingY;
+        calcScore(fallingY, targetY);
+        currentStage = 'NOSE';
+        fallingY = 0;
+        stageInfo.innerText = "다음: 콧대/코 맞추기!";
+    } else if (currentStage === 'NOSE') {
+        targetY = nose.y;
+        matchedPositions.nose = fallingY;
+        calcScore(fallingY, targetY);
+        currentStage = 'MOUTH';
+        fallingY = 0;
+        stageInfo.innerText = "마지막: 입술 맞추기!";
+    } else if (currentStage === 'MOUTH') {
+        targetY = mouth.y;
+        matchedPositions.mouth = fallingY;
+        calcScore(fallingY, targetY);
+        currentStage = 'FINISH';
+        stageInfo.innerHTML = `게임 종료! 👑`;
+    }
+}
+
+function calcScore(currentY, targetY) {
+    const diff = Math.abs(currentY - targetY);
+    if (diff < 40) score += 100;      
+    else if (diff < 80) score += 50;  
+    else score += 10;                 
+    scoreInfo.innerText = `점수: ${score}`;
+}
+
+// 잘라낸 사용자의 실제 얼굴 조각들을 매핑하는 함수
+function drawFaceParts(videoImg, scale, xOffset, yOffset, lEye, rEye, nose, mouth) {
+    const getSourceX = (canvasX) => (canvasX - xOffset) / scale;
+    const getSourceY = (canvasY) => (canvasY - yOffset) / scale;
+
+    // 파란 선(stroke)을 완전히 배제하고 깔끔하게 clip면만 렌더링하도록 수정
+    const cropAndDraw = (cX, cY, sW, sH, targetX, targetY, isNose = false) => {
+        let srcX = getSourceX(cX) - sW/2;
+        let srcY = getSourceY(cY) - sH/2;
+
+        if (srcX < 0) srcX = 0;
+        if (srcY < 0) srcY = 0;
+        if (srcX + sW > videoImg.width) sW = videoImg.width - srcX;
+        if (srcY + sH > videoImg.height) sH = videoImg.height - srcY;
+
+        canvasCtx.save();
+        canvasCtx.beginPath();
+        
+        if (isNose) {
+            // 코 파츠는 높은 삼각형 마스킹 스타일 구현
+            canvasCtx.moveTo(targetX, targetY - (sH * scale) / 2); // 삼각형 꼭대기(콧대)
+            canvasCtx.lineTo(targetX - (sW * scale) / 2, targetY + (sH * scale) / 2); // 좌측 하단
+            canvasCtx.lineTo(targetX + (sW * scale) / 2, targetY + (sH * scale) / 2); // 우측 하단
+            canvasCtx.closePath();
+        } else {
+            // 눈, 입은 타원 마스킹
+            canvasCtx.ellipse(targetX, targetY, sW*scale/2, sH*scale/2, 0, 0, 2 * Math.PI);
+        }
+        
+        canvasCtx.clip();
+        
+        canvasCtx.drawImage(
+            videoImg, 
+            srcX, srcY, sW, sH, 
+            targetX - (sW*scale)/2, targetY - (sH*scale)/2, sW*scale, sH*scale
+        );
+        
+        // canvasCtx.stroke(); 부분을 삭제하여 절제선 테두리를 보이지 않게 처리함
+        canvasCtx.restore();
+    };
+
+    // A. 사용자가 맞춘 위치에 누적 고정될 파츠들
+    if (matchedPositions.leftEye)  cropAndDraw(lEye.x, lEye.y, 110, 50, lEye.x, matchedPositions.leftEye);
+    if (matchedPositions.rightEye) cropAndDraw(rEye.x, rEye.y, 110, 50, rEye.x, matchedPositions.rightEye);
+    if (matchedPositions.nose)     cropAndDraw(nose.x, nose.y, 90, 120, nose.x, matchedPositions.nose, true); // 삼각형 코
+    if (matchedPositions.mouth)    cropAndDraw(mouth.x, mouth.y, 200, 60, mouth.x, matchedPositions.mouth);   // 넓은 입
+
+    // B. 실시간 낙하중인 파츠
+    if (currentStage === 'LEFT_EYE') {
+        cropAndDraw(lEye.x, lEye.y, 110, 50, lEye.x, fallingY);
+    } else if (currentStage === 'RIGHT_EYE') {
+        cropAndDraw(rEye.x, rEye.y, 110, 50, rEye.x, fallingY);
+    } else if (currentStage === 'NOSE') {
+        cropAndDraw(nose.x, nose.y, 90, 120, nose.x, fallingY, true);
+    } else if (currentStage === 'MOUTH') {
+        cropAndDraw(mouth.x, mouth.y, 200, 60, mouth.x, fallingY);
+    }
+}
+</script>
+</body>
+</html>
